@@ -14,6 +14,7 @@ import {
   isNotNull,
   isNull,
   lt,
+  notInArray,
   or,
   sql,
   type SQL,
@@ -179,9 +180,12 @@ function inspect(bytes: Uint8Array, declaredType: string | null) {
   if (bytes.byteLength === 0) throw new UploadError("Empty image");
   if (bytes.byteLength > MAX_UPLOAD_BYTES)
     throw new UploadError("Image is too large (max 25 MB)", 413);
-  const contentType = sniffContentType(bytes, declaredType ?? "image/png");
-  if (!ALLOWED_TYPES.has(contentType))
-    throw new UploadError(`Unsupported image type: ${contentType}`, 415);
+  // The file's own bytes decide its type; a declared type is never trusted, so
+  // an HTML or SVG file labelled image/png is rejected instead of stored.
+  void declaredType;
+  const contentType = sniffContentType(bytes);
+  if (!contentType || !ALLOWED_TYPES.has(contentType))
+    throw new UploadError("Unsupported file: only PNG, JPEG, GIF and WebP images are accepted", 415);
   const dims = imageDimensions(bytes);
   return { contentType, dims };
 }
@@ -191,11 +195,12 @@ async function uploadBlob(
   id: string,
   bytes: Uint8Array,
   contentType: string,
+  isPrivate: boolean,
 ) {
   const ext = extensionFor(contentType);
   const t0 = Date.now();
   const res = await withTimeout(
-    storage().put(`captures/${owner}/${id}.${ext}`, bytes, contentType),
+    storage().put(`captures/${owner}/${id}.${ext}`, bytes, contentType, { private: isPrivate }),
     25_000,
     "storing the image",
   );
@@ -236,7 +241,8 @@ export async function storeCapture(opts: {
   const { contentType, dims } = inspect(opts.bytes, opts.declaredType);
   const id = captureId();
   const owner = opts.userId ?? `anon-${opts.deviceId}`;
-  const blob = await uploadBlob(owner, id, opts.bytes, contentType);
+  const policy = opts.meta?.accessPolicy ?? "anyone";
+  const blob = await uploadBlob(owner, id, opts.bytes, contentType, policy === "only_me");
   const [row] = await withTimeout((async () => (await db())
     .insert(schema.captures)
     .values({
@@ -257,7 +263,7 @@ export async function storeCapture(opts: {
       sourceTitle: clip(opts.meta?.sourceTitle, 300),
       sourceUrl: clip(opts.meta?.sourceUrl, 2000),
       ocrText: clip(opts.meta?.ocrText, 20000),
-      accessPolicy: opts.meta?.accessPolicy ?? "anyone",
+      accessPolicy: policy,
       sourceId: clip(opts.meta?.sourceId, 200),
       // Imports keep the original capture time; "updated" then means edited
       // after that moment, not "imported", so both stamps start equal.
@@ -284,12 +290,81 @@ export async function updateCaptureMeta(
   if ("description" in patch) set.description = clip(patch.description, 2000);
   if (patch.tags) set.tags = normalizeTags(patch.tags);
   if (patch.accessPolicy && isAccessPolicy(patch.accessPolicy)) set.accessPolicy = patch.accessPolicy;
+  // Changing who can see it moves the file: "Only me" images must not stay
+  // at the public URL that may already have been shared.
+  const nextPolicy = isAccessPolicy(set.accessPolicy) ? set.accessPolicy : null;
+  const moved =
+    nextPolicy && nextPolicy !== capture.accessPolicy ? await copyForPolicy(capture, nextPolicy) : null;
+  if (moved) Object.assign(set, moved);
   const [row] = await (await db())
     .update(schema.captures)
     .set(set)
     .where(eq(schema.captures.id, capture.id))
     .returning();
+  if (moved && moved.blobUrl !== capture.blobUrl) {
+    await storageFor(capture.blobUrl).delete(capture.blobUrl).catch(() => {});
+  }
   return row;
+}
+
+/**
+ * Stores a copy of the capture's image where `policy` wants it (a private
+ * key for "only_me", a public one for "anyone"). Returns the columns to save,
+ * or null when the file already sits in the right place. The caller saves
+ * them and then deletes the old object.
+ */
+async function copyForPolicy(
+  capture: Capture,
+  policy: AccessPolicy,
+): Promise<Pick<Capture, "blobUrl" | "blobPathname" | "access"> | null> {
+  const wantPrivate = policy === "only_me";
+  if ((capture.access === "private") === wantPrivate) return null;
+  // Public→private is the one that matters; a legacy Vercel Blob store that
+  // cannot make the other move simply keeps the file where it is.
+  const obj = await openCaptureImage(capture);
+  if (!obj) throw new UploadError("The image file is missing", 404);
+  const bytes = new Uint8Array(await new Response(obj.stream).arrayBuffer());
+  const owner = capture.userId ?? `anon-${capture.deviceId ?? "unknown"}`;
+  const blob = await uploadBlob(owner, capture.id, bytes, capture.contentType, wantPrivate);
+  return { blobUrl: blob.url, blobPathname: blob.pathname, access: blob.access };
+}
+
+/**
+ * Moves the files of "Only me" captures that still sit at a public URL
+ * (made before private storage existed) to private keys. Returns how many
+ * were moved and how many remain; call it repeatedly until none remain.
+ */
+export async function securePrivateCaptures(budgetMs = 40_000): Promise<{ moved: number; failed: number; remaining: number }> {
+  const c = schema.captures;
+  const pending = and(eq(c.accessPolicy, "only_me"), eq(c.access, "public"))!;
+  const started = Date.now();
+  let moved = 0;
+  let failed = 0;
+  const skip: string[] = [];
+  while (Date.now() - started < budgetMs) {
+    const rows = await (await db())
+      .select()
+      .from(c)
+      .where(skip.length ? and(pending, notInArray(c.id, skip)) : pending)
+      .limit(10);
+    if (!rows.length) break;
+    for (const row of rows) {
+      if (Date.now() - started >= budgetMs) break;
+      try {
+        const patch = await copyForPolicy(row, "only_me");
+        if (!patch) continue;
+        await (await db()).update(c).set(patch).where(eq(c.id, row.id));
+        await storageFor(row.blobUrl).delete(row.blobUrl).catch(() => {});
+        moved++;
+      } catch (err) {
+        console.error(`[secure] ${row.id}: ${err instanceof Error ? err.message : err}`);
+        skip.push(row.id);
+        failed++;
+      }
+    }
+  }
+  const [{ n }] = await (await db()).select({ n: count() }).from(c).where(pending);
+  return { moved, failed, remaining: Number(n) };
 }
 
 /** Replaces the image of an existing capture (after editing in the browser). */
@@ -300,7 +375,7 @@ export async function replaceCaptureImage(
 ): Promise<Capture> {
   const { contentType, dims } = inspect(bytes, declaredType);
   const owner = capture.userId ?? `anon-${capture.deviceId ?? "unknown"}`;
-  const blob = await uploadBlob(owner, capture.id, bytes, contentType);
+  const blob = await uploadBlob(owner, capture.id, bytes, contentType, capture.accessPolicy === "only_me");
   const [row] = await (await db())
     .update(schema.captures)
     .set({
@@ -544,7 +619,8 @@ export async function topTags(owner: CaptureOwner, limit = 12): Promise<string[]
  * CDN can cache it forever).
  */
 export function imageUrl(c: Capture): string {
-  if (c.access === "private") {
+  // "Only me" always goes through /r/<id>, which checks who is asking.
+  if (c.access === "private" || c.accessPolicy === "only_me") {
     return `${appUrl()}/r/${c.id}?v=${c.updatedAt.getTime()}`;
   }
   return c.blobUrl;

@@ -83,12 +83,19 @@ export function imageDimensions(
   return null;
 }
 
-export function sniffContentType(buf: Uint8Array, fallback: string): string {
-  if (buf[0] === 0x89 && buf[1] === 0x50) return "image/png";
-  if (buf[0] === 0xff && buf[1] === 0xd8) return "image/jpeg";
-  if (buf[0] === 0x47 && buf[1] === 0x49) return "image/gif";
-  if (buf[0] === 0x52 && buf[1] === 0x49 && buf[8] === 0x57) return "image/webp";
-  return fallback;
+/**
+ * The image type from the file's magic bytes, or null when the bytes are not
+ * a PNG, JPEG, GIF or WebP image. Declared types are never consulted.
+ */
+export function sniffContentType(buf: Uint8Array): string | null {
+  const at = (off: number, ...bytes: number[]) =>
+    buf.length >= off + bytes.length && bytes.every((b, i) => buf[off + i] === b);
+  const ascii = (off: number, text: string) => at(off, ...Array.from(text, (ch) => ch.charCodeAt(0)));
+  if (at(0, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return "image/png";
+  if (at(0, 0xff, 0xd8, 0xff)) return "image/jpeg";
+  if (ascii(0, "GIF87a") || ascii(0, "GIF89a")) return "image/gif";
+  if (ascii(0, "RIFF") && ascii(8, "WEBP")) return "image/webp";
+  return null;
 }
 
 export const ALLOWED_TYPES = new Set([

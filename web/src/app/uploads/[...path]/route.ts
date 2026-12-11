@@ -1,5 +1,6 @@
+import { posix } from "node:path";
 import { NextResponse } from "next/server";
-import { readLocalObject } from "@/lib/storage";
+import { PRIVATE_PREFIX, readLocalObject } from "@/lib/storage";
 
 export const runtime = "nodejs";
 
@@ -9,7 +10,10 @@ export async function GET(
   ctx: { params: Promise<{ path: string[] }> },
 ) {
   const { path } = await ctx.params;
-  const obj = await readLocalObject(path.join("/"));
+  const rel = posix.normalize(path.join("/"));
+  // "Only me" captures are streamed through /r/<id> after an access check.
+  if (rel.startsWith(PRIVATE_PREFIX)) return new NextResponse("Not found", { status: 404 });
+  const obj = await readLocalObject(rel);
   if (!obj) return new NextResponse("Not found", { status: 404 });
   return new NextResponse(new Uint8Array(obj.bytes), {
     headers: {

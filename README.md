@@ -75,6 +75,21 @@ the app's device-code sign-in also links the Mac that requested the code
 password. Every `?next=` redirect goes through `safeNext()` in
 `src/lib/redirect.ts`, which only allows paths on this site.
 
+"Only me" captures are stored under a `private/` key with a 128-bit random
+suffix that never leaves the server: their images load through `/r/<id>`,
+which checks who is asking, and switching a capture's visibility moves its
+file (the old public URL stops working). Captures made private before this
+existed are moved with the button on `/admin`. With `CLOUDFLARE_ZONE_ID` and a
+`CLOUDFLARE_API_TOKEN` (permission *Cache Purge*) set, removed public files are
+also purged from Cloudflare's edge cache at once.
+
+The device-code approval page shows when and where the code was requested; if
+that network differs from the browser's, it warns that someone may have sent
+the link and requires an explicit "I started this on my own Mac". Uploads are
+checked by magic bytes (PNG, JPEG, GIF, WebP only) and rate-limited in Postgres
+(`src/lib/ratelimit.ts`): anonymous 60/hour per Mac and 60/hour, 300/day per
+network; accounts 600/hour; sign-in codes 20/hour per network.
+
 ## SEO
 
 - **Indexable pages:** `/`, `/download` and `/gyazo-alternative` — each with a
@@ -145,7 +160,8 @@ Vercel Blob on the Hobby plan gets suspended for 30 days once its limits are hit
 3. In the Vercel project add the environment variables (Production + Preview):
    `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`.
    Optional `R2_PUBLIC_BASE_URL` if the bucket has a public custom domain
-   (then images are served straight from Cloudflare instead of through `/r/<id>`).
+   (then images are served straight from Cloudflare instead of through `/r/<id>`;
+   "Only me" images are still streamed through `/r/<id>`).
    Production uses `https://img.snimok.xyz`; after adding the variable run
    `POST /api/admin/migrate-storage?key=$DEBUG_KEY` with body `{"mode":"publicize"}`
    (repeat until `remaining` is 0) to rewrite existing private references.

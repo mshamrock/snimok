@@ -5,6 +5,7 @@ import {
   captureJson,
   deviceIdFromRequest,
   isAccessPolicy,
+  MAX_UPLOAD_BYTES,
   normalizeTags,
   storeCapture,
   UploadError,
@@ -12,6 +13,7 @@ import {
   type CaptureMeta,
 } from "@/lib/captures";
 import { captureUrl } from "@/lib/env";
+import { clientIp, consume, ipKey, RateLimitError, type Limit } from "@/lib/ratelimit";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -34,6 +36,25 @@ function str(form: FormData, ...names: string[]): string | null {
   }
   return null;
 }
+/**
+ * Upload limits. Anonymous uploads need nothing but a made-up device id, so
+ * they are also counted per network address; accounts get a generous cap that
+ * only stops runaway scripts or a leaked token.
+ */
+function uploadLimits(userId: string | null, deviceId: string | null, req: Request): Limit[] {
+  const HOUR = 3600;
+  if (userId) return [{ key: `upload:user:${userId}`, max: 600, windowSec: HOUR }];
+  const limits: Limit[] = [{ key: `upload:device:${deviceId}`, max: 60, windowSec: HOUR }];
+  const ip = ipKey(clientIp(req));
+  if (ip) {
+    limits.push(
+      { key: `upload:anon-ip:${ip}`, max: 60, windowSec: HOUR },
+      { key: `upload:anon-ip-day:${ip}`, max: 300, windowSec: 24 * HOUR },
+    );
+  }
+  return limits;
+}
+
 export async function POST(req: Request) {
   const user = await authenticateRequest(req);
   // Desktop app: X-Snimok-Device header. Browser upload without an account:
@@ -44,6 +65,22 @@ export async function POST(req: Request) {
       { error: "Unauthorized: sign in or send an X-Snimok-Device header" },
       { status: 401 },
     );
+  }
+
+  try {
+    await consume(uploadLimits(user?.id ?? null, deviceId, req));
+  } catch (err) {
+    if (!(err instanceof RateLimitError)) throw err;
+    return NextResponse.json(
+      { error: user ? err.message : `${err.message} Connect an account in the app for higher limits.` },
+      { status: 429, headers: { "Retry-After": String(err.retryAfter) } },
+    );
+  }
+
+  // Reject oversized bodies before reading them into memory.
+  const declaredLength = Number(req.headers.get("content-length"));
+  if (declaredLength > MAX_UPLOAD_BYTES + 64 * 1024) {
+    return NextResponse.json({ error: "Image is too large (max 25 MB)" }, { status: 413 });
   }
 
   try {

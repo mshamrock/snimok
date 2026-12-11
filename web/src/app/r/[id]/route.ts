@@ -26,7 +26,9 @@ export async function GET(
   // the `download` attribute on cross-origin links (the image lives on img.*).
   const download = params.has("download");
 
-  if (capture.access !== "private" && !download) {
+  // "Only me" is always streamed after the check above, never redirected:
+  // a redirect would hand out the storage URL.
+  if (capture.access !== "private" && !download && !restricted) {
     return NextResponse.redirect(capture.blobUrl, {
       status: 302,
       headers: { "Cache-Control": "no-store" },
@@ -50,14 +52,20 @@ export async function GET(
   const headers: Record<string, string> = {
     "Content-Type": capture.contentType,
     "Cache-Control":
-      restricted || download
+      download || (restricted && !versioned)
         ? "private, no-store"
-        : versioned
+        : restricted
+          ? // Browser-only cache of a version the viewer was allowed to see.
+            "private, max-age=86400"
+          : versioned
           ? "public, max-age=31536000, s-maxage=31536000, immutable"
           : "public, max-age=0, s-maxage=60",
     "Content-Disposition": download ? `attachment; filename="${filename}"` : "inline",
+    "X-Content-Type-Options": "nosniff",
   };
   if (obj.size) headers["Content-Length"] = String(obj.size);
+  // The answer depends on who asks: keep shared caches from mixing viewers.
+  if (restricted) headers["Vary"] = "Cookie";
   return new NextResponse(obj.stream, { headers });
 }
 

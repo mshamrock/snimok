@@ -118,11 +118,13 @@ export function CaptureView({
     return () => window.removeEventListener("keydown", onKey);
   }, [editing, neighbors, router]);
 
-  function save(patch: Parameters<typeof updateCapture>[1]) {
+  function save(patch: Parameters<typeof updateCapture>[1], onFail?: () => void) {
     startSave(async () => {
       const res = await updateCapture(capture.id, patch);
-      if (!res.ok) notify(res.error);
-      else if (res.tags && patch.tags) setTags(res.tags);
+      if (!res.ok) {
+        onFail?.();
+        notify(res.error);
+      } else if (res.tags && patch.tags) setTags(res.tags);
     });
   }
 
@@ -139,9 +141,10 @@ export function CaptureView({
     save({ tags: next });
   }
   function setAccess(p: "anyone" | "only_me") {
+    const before = policy;
     setPolicy(p);
     setMenu(null);
-    save({ accessPolicy: p });
+    save({ accessPolicy: p }, () => setPolicy(before));
     notify(p === "only_me" ? "Only you can open this link" : "Anyone with the link can view");
   }
 

@@ -1,5 +1,5 @@
 import "server-only";
-import { desc, eq, isNull, sql } from "drizzle-orm";
+import { and, count, desc, eq, isNull, sql } from "drizzle-orm";
 import { db, schema } from "@/db";
 import type { User } from "@/db/schema";
 
@@ -88,4 +88,14 @@ export async function anonymousStats(): Promise<{ captures: number; gifs: number
     .from(c)
     .where(isNull(c.userId));
   return row ?? { captures: 0, gifs: 0, bytes: 0, devices: 0 };
+}
+
+/** "Only me" captures whose file still sits at a public URL (made before private storage). */
+export async function publicPrivateFiles(): Promise<number> {
+  const c = schema.captures;
+  const [row] = await (await db())
+    .select({ n: count() })
+    .from(c)
+    .where(and(eq(c.accessPolicy, "only_me"), eq(c.access, "public")));
+  return Number(row?.n ?? 0);
 }

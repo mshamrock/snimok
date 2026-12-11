@@ -6,6 +6,7 @@ import {
   integer,
   index,
   boolean,
+  primaryKey,
 } from "drizzle-orm/pg-core";
 
 export const users = pgTable("users", {
@@ -79,6 +80,10 @@ export const deviceCodes = pgTable("device_codes", {
   token: text("token"),
   /** The desktop install that asked for the code; linked to the account on approval. */
   deviceId: text("device_id"),
+  /** Hashed IP of the app that asked for the code: approving from another network gets a warning. */
+  requesterIp: text("requester_ip"),
+  /** "City, CC" of that request, shown on the approval page. */
+  requesterPlace: text("requester_place"),
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()
     .defaultNow(),
@@ -136,3 +141,14 @@ export type AccessPolicy = "anyone" | "only_me";
 export type User = typeof users.$inferSelect;
 export type Capture = typeof captures.$inferSelect;
 export type ApiToken = typeof apiTokens.$inferSelect;
+
+/** Fixed-window counters for rate limits (uploads, sign-in codes). */
+export const rateLimits = pgTable(
+  "rate_limits",
+  {
+    key: text("key").notNull(),
+    windowStart: timestamp("window_start", { withTimezone: true }).notNull(),
+    count: integer("count").notNull().default(0),
+  },
+  (t) => [primaryKey({ columns: [t.key, t.windowStart] }), index("rate_limits_window_idx").on(t.windowStart)],
+);

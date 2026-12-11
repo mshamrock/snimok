@@ -4,6 +4,8 @@ import { appUrl } from "@/lib/env";
 
 export type BlobAccess = "public" | "private";
 export type StoredObject = { url: string; pathname: string; access: BlobAccess };
+/** `private: true` keeps the object off the public bucket domain ("Only me" captures). */
+export type PutOptions = { private?: boolean };
 export type OpenedObject = {
   stream: ReadableStream<Uint8Array>;
   contentType: string;
@@ -11,7 +13,7 @@ export type OpenedObject = {
 };
 
 export interface ObjectStorage {
-  put(pathname: string, bytes: Uint8Array, contentType: string): Promise<StoredObject>;
+  put(pathname: string, bytes: Uint8Array, contentType: string, opts?: PutOptions): Promise<StoredObject>;
   /** Streams an object; needed for private stores whose URLs are not public. */
   open(url: string, access: BlobAccess): Promise<OpenedObject | null>;
   delete(url: string): Promise<void>;
@@ -68,9 +70,14 @@ function isPrivateStoreError(err: unknown): boolean {
   return /private store|private access/i.test(msg);
 }
 
-/** Production: Vercel Blob. Works with public and private stores. */
+/** Unguessable hex string for object keys (never Math.random: keys of private objects are secrets). */
+function secretSuffix(bytes = 16): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Legacy: Vercel Blob. Works with public and private stores. */
 const vercelBlob: ObjectStorage = {
-  async put(pathname, bytes, contentType) {
+  async put(pathname, bytes, contentType, opts) {
     const { put } = await import("@vercel/blob");
     const body = Buffer.from(bytes);
     const common = {
@@ -81,7 +88,7 @@ const vercelBlob: ObjectStorage = {
     };
     const configured = configuredAccess();
     const t0 = Date.now();
-    if (configured !== "private" && !g.__snimokBlobPrivate) {
+    if (!opts?.private && configured !== "private" && !g.__snimokBlobPrivate) {
       try {
         const res = await put(pathname, body, { access: "public", ...common });
         return { url: res.url, pathname: res.pathname, access: "public" };
@@ -120,19 +127,21 @@ const vercelBlob: ObjectStorage = {
 
 /** Local development: files under ./.uploads served by /uploads/[...path]. */
 const LOCAL_DIR = ".uploads";
+/** Key prefix of objects that must never be served from a public URL. */
+export const PRIVATE_PREFIX = "private/";
 const localFiles: ObjectStorage = {
-  async put(pathname, bytes, contentType) {
+  async put(pathname, bytes, contentType, opts) {
     const fs = await import("node:fs/promises");
     const path = await import("node:path");
-    const { randomBytes } = await import("node:crypto");
     const ext = path.extname(pathname);
     const stem = pathname.slice(0, pathname.length - ext.length);
-    const unique = `${stem}-${randomBytes(6).toString("hex")}${ext}`;
+    // Private objects live under private/, which /uploads refuses to serve.
+    const unique = opts?.private ? `${PRIVATE_PREFIX}${stem}-${secretSuffix()}${ext}` : `${stem}-${secretSuffix(6)}${ext}`;
     const abs = path.join(process.cwd(), LOCAL_DIR, unique);
     await fs.mkdir(path.dirname(abs), { recursive: true });
     await fs.writeFile(abs, bytes);
     await fs.writeFile(`${abs}.type`, contentType);
-    return { url: `${appUrl()}/uploads/${unique}`, pathname: unique, access: "public" };
+    return { url: `${appUrl()}/uploads/${unique}`, pathname: unique, access: opts?.private ? "private" : "public" };
   },
   async open(url) {
     const rel = new URL(url).pathname.replace(/^\/uploads\//, "");
@@ -205,17 +214,41 @@ function r2Key(cfg: R2Config, url: string): string | null {
   return null;
 }
 
-function randomSuffix(): string {
-  return Math.random().toString(36).slice(2, 8) + Math.random().toString(36).slice(2, 8);
+/**
+ * Deletes a public object from Cloudflare's edge cache, so a capture switched
+ * to "Only me" (or deleted) stops loading from img.* right away instead of
+ * when the cached copy expires. Needs CLOUDFLARE_ZONE_ID and a
+ * CLOUDFLARE_API_TOKEN with the "Cache Purge" permission; without them the
+ * object is still gone from the bucket, only edge copies linger.
+ */
+async function purgeEdgeCache(url: string): Promise<void> {
+  const zone = process.env.CLOUDFLARE_ZONE_ID;
+  const token = process.env.CLOUDFLARE_API_TOKEN;
+  if (!zone || !token) return;
+  try {
+    const res = await fetch(`https://api.cloudflare.com/client/v4/zones/${zone}/purge_cache`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ files: [url] }),
+    });
+    if (!res.ok) console.warn(`[r2] cache purge failed: HTTP ${res.status}`);
+  } catch (err) {
+    console.warn(`[r2] cache purge failed: ${err instanceof Error ? err.message : err}`);
+  }
 }
 
 const r2Storage: ObjectStorage = {
-  async put(pathname, bytes, contentType) {
+  async put(pathname, bytes, contentType, opts) {
     const cfg = r2Config();
     if (!cfg) throw new Error("R2 is not configured");
     const { PutObjectCommand } = await import("@aws-sdk/client-s3");
     const dot = pathname.lastIndexOf(".");
-    const key = dot > 0 ? `${pathname.slice(0, dot)}-${randomSuffix()}${pathname.slice(dot)}` : `${pathname}-${randomSuffix()}`;
+    const stem = dot > 0 ? pathname.slice(0, dot) : pathname;
+    const ext = dot > 0 ? pathname.slice(dot) : "";
+    // The bucket is public behind img.*, so a private object is only as
+    // private as its key: a 128-bit random key that never leaves the server
+    // (it is streamed through /r/<id> after an access check).
+    const key = opts?.private ? `${PRIVATE_PREFIX}${stem}-${secretSuffix()}${ext}` : `${stem}-${secretSuffix(6)}${ext}`;
     const client = await s3Client(cfg);
     await client.send(
       new PutObjectCommand({
@@ -223,10 +256,10 @@ const r2Storage: ObjectStorage = {
         Key: key,
         Body: Buffer.from(bytes),
         ContentType: contentType,
-        CacheControl: "public, max-age=31536000, immutable",
+        CacheControl: opts?.private ? "private, no-store" : "public, max-age=31536000, immutable",
       }),
     );
-    return cfg.publicBase
+    return cfg.publicBase && !opts?.private
       ? { url: `${cfg.publicBase}/${encodeURI(key)}`, pathname: key, access: "public" }
       : { url: `r2://${cfg.bucket}/${key}`, pathname: key, access: "private" };
   },
@@ -258,6 +291,7 @@ const r2Storage: ObjectStorage = {
     const { DeleteObjectCommand } = await import("@aws-sdk/client-s3");
     const client = await s3Client(cfg);
     await client.send(new DeleteObjectCommand({ Bucket: cfg.bucket, Key: key }));
+    if (url.startsWith("https://")) await purgeEdgeCache(url);
   },
 };
 

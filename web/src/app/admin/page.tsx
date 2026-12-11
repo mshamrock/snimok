@@ -2,7 +2,8 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Header } from "@/components/Header";
 import { getCurrentUser, requireUser } from "@/lib/auth";
-import { anonymousStats, isAdmin, SORTS, userStats, type Sort, type UserStats } from "@/lib/admin";
+import { anonymousStats, isAdmin, publicPrivateFiles, SORTS, userStats, type Sort, type UserStats } from "@/lib/admin";
+import { SecurePrivateButton } from "@/components/SecurePrivateButton";
 import { getTimeZone } from "@/lib/tz";
 
 // Non-admins must not learn the page exists, not even from the tab title.
@@ -32,7 +33,7 @@ export default async function AdminPage({
   const sp = await searchParams;
   const raw = Array.isArray(sp.sort) ? sp.sort[0] : sp.sort;
   const sort: Sort = (SORTS as readonly string[]).includes(raw ?? "") ? (raw as Sort) : "captures";
-  const [rows, anon, tz] = await Promise.all([userStats(sort), anonymousStats(), getTimeZone()]);
+  const [rows, anon, tz, exposed] = await Promise.all([userStats(sort), anonymousStats(), getTimeZone(), publicPrivateFiles()]);
 
   const dateFmt = new Intl.DateTimeFormat("en", { timeZone: tz, dateStyle: "medium" });
   const sum = (k: keyof Pick<UserStats, "captures" | "images" | "gifs" | "bytes" | "imported">) =>
@@ -130,6 +131,18 @@ export default async function AdminPage({
             </tbody>
           </table>
         </div>
+
+        {exposed > 0 ? (
+          <section className="card space-y-2 px-4 py-3" aria-labelledby="exposed-files">
+            <h2 id="exposed-files" className="label">Storage</h2>
+            <p className="text-sm text-muted">
+              {nf.format(exposed)} “Only me” capture{exposed === 1 ? " was" : "s were"} made before private
+              storage existed; {exposed === 1 ? "its file is" : "their files are"} still reachable by direct
+              image URL.
+            </p>
+            <SecurePrivateButton pending={exposed} />
+          </section>
+        ) : null}
       </main>
     </>
   );

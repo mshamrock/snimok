@@ -1,9 +1,10 @@
 "use server";
 
-import { and, eq, gt, isNull } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { db, schema } from "@/db";
 import { createApiToken, getCurrentUser } from "@/lib/auth";
 import { linkDeviceCaptures } from "@/lib/captures";
+import { fromSameNetwork, pendingCode } from "@/lib/devicecodes";
 
 export type ConnectState = { ok?: boolean; error?: string } | undefined;
 
@@ -16,25 +17,19 @@ export async function approveDeviceCode(
   const code = String(formData.get("code") ?? "").trim().toLowerCase();
   if (!code) return { error: "Missing code." };
 
-  const rows = await (await db())
-    .select()
-    .from(schema.deviceCodes)
-    .where(
-      and(
-        eq(schema.deviceCodes.code, code),
-        gt(schema.deviceCodes.expiresAt, new Date()),
-        isNull(schema.deviceCodes.token),
-      ),
-    )
-    .limit(1);
-  if (!rows[0]) {
+  const row = await pendingCode(code);
+  if (!row) {
     return { error: "This code is invalid or has expired. Try again from the app." };
+  }
+  // Anyone can start a sign-in and send the link around: from another
+  // network the approval has to be an explicit "this is my Mac".
+  if (!(await fromSameNetwork(row)) && formData.get("confirm") !== "mine") {
+    return { error: "Confirm that you started this on your own Mac." };
   }
   const token = await createApiToken(user.id, "Snimok for Mac");
   // The user just approved this Mac's code: link the Mac that asked for it
   // (stored with the code), not whatever device cookie this browser carries.
-  const requester = rows[0].deviceId;
-  if (requester) await linkDeviceCaptures(user.id, requester).catch(() => 0);
+  if (row.deviceId) await linkDeviceCaptures(user.id, row.deviceId).catch(() => 0);
   await (await db())
     .update(schema.deviceCodes)
     .set({ token })

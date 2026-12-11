@@ -77,6 +77,8 @@ export const apiTokens = pgTable(
 export const deviceCodes = pgTable("device_codes", {
   code: text("code").primaryKey(),
   token: text("token"),
+  /** The desktop install that asked for the code; linked to the account on approval. */
+  deviceId: text("device_id"),
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()
     .defaultNow(),

@@ -64,10 +64,16 @@ desktop/   Swift menu-bar app for macOS 13+ (SwiftPM, no Xcode project needed)
 Signing in is optional. Every install has a random device id; uploads without
 an account are stored as anonymous captures owned by that device, and the app
 opens links through `/claim?device=…&next=…`, which drops a device cookie in the
-browser so it can edit those captures and see them under `/captures`. When the
-user registers or logs in (in that browser, or via the app's device-code sign-in
-from the menu bar), all anonymous captures of the device are linked to the
-account. Accounts are email + password.
+browser so it can edit those captures and see them under `/captures`. A device
+is never linked to an account just because a browser carries its cookie: anyone
+can send a `/claim` link, so a signed-in user sees a banner in the library with
+the Mac's captures and links them only by clicking *Add to my account* (a Server
+Action, so cross-site posts are rejected); *Not mine* forgets the device. After
+that, new uploads of the linked Mac join the account automatically. Approving
+the app's device-code sign-in also links the Mac that requested the code
+(`device_codes.device_id`), never the browser's cookie. Accounts are email +
+password. Every `?next=` redirect goes through `safeNext()` in
+`src/lib/redirect.ts`, which only allows paths on this site.
 
 ## SEO
 

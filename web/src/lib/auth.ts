@@ -7,7 +7,6 @@ import bcrypt from "bcryptjs";
 import { db, schema } from "@/db";
 import type { User } from "@/db/schema";
 import { rowId, secret } from "@/lib/ids";
-import { deviceIdFromRequest, linkDeviceCaptures } from "@/lib/captures";
 
 export const SESSION_COOKIE = "snimok_session";
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
@@ -28,8 +27,8 @@ export async function createSession(userId: string): Promise<void> {
   const id = secret();
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
   await (await db()).insert(schema.sessions).values({ id, userId, expiresAt });
-  // Anonymous captures made by this browser's desktop app now belong to the user.
-  await linkDeviceCaptures(userId, await deviceIdFromRequest()).catch(() => 0);
+  // A device cookie is NOT adopted here: it may have been planted via /claim.
+  // The library shows a consent banner for that Mac's captures instead.
   const jar = await cookies();
   jar.set(SESSION_COOKIE, id, {
     httpOnly: true,

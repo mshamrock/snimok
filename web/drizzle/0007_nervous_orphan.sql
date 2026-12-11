@@ -1,0 +1,1 @@
+ALTER TABLE "device_codes" ADD COLUMN "device_id" text;

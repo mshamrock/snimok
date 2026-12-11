@@ -12,13 +12,10 @@ import {
   verifyPassword,
 } from "@/lib/auth";
 import { rowId } from "@/lib/ids";
+import { safeNext } from "@/lib/redirect";
 
 export type AuthState = { error?: string } | undefined;
 
-function safeNext(raw: unknown): string {
-  const s = typeof raw === "string" ? raw : "";
-  return s.startsWith("/") && !s.startsWith("//") ? s : "/captures";
-}
 
 export async function register(
   _prev: AuthState,

@@ -18,7 +18,9 @@ export async function POST(req: Request) {
   const device = req.headers.get(DEVICE_HEADER)?.trim();
   const code = deviceCode();
   const expiresAt = new Date(Date.now() + CODE_TTL_MS);
-  await (await db()).insert(schema.deviceCodes).values({ code, expiresAt });
+  await (await db())
+    .insert(schema.deviceCodes)
+    .values({ code, expiresAt, deviceId: isValidDeviceId(device) ? device : null });
   // Opportunistic cleanup of stale codes.
   void (await db())
     .delete(schema.deviceCodes)

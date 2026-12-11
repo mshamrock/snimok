@@ -104,6 +104,35 @@ export function ownerName(user: Pick<User, "email" | "displayName"> | null): str
 }
 
 /** Attach every anonymous capture made by `deviceId` to `userId`. */
+/** Account a desktop install was linked to with the user's consent, or null. */
+export async function linkedUserOf(deviceId: string): Promise<string | null> {
+  const [row] = await (await db())
+    .select({ userId: schema.deviceLinks.userId })
+    .from(schema.deviceLinks)
+    .where(eq(schema.deviceLinks.deviceId, deviceId))
+    .limit(1);
+  return row?.userId ?? null;
+}
+
+/** Anonymous captures of a device that belong to no account yet (newest first). */
+export async function unclaimedCaptures(deviceId: string, limit = 4): Promise<{ total: number; latest: Capture[] }> {
+  const c = schema.captures;
+  const where = and(eq(c.deviceId, deviceId), isNull(c.userId))!;
+  const d = await db();
+  const [counted, latest] = await Promise.all([
+    d.select({ n: count() }).from(c).where(where),
+    d.select().from(c).where(where).orderBy(desc(c.createdAt)).limit(limit),
+  ]);
+  return { total: Number(counted[0]?.n ?? 0), latest };
+}
+
+/**
+ * Moves a device's anonymous captures into an account and remembers the link.
+ * Only call it after the user agreed (the consent banner's server action, or
+ * approving that very Mac's sign-in code): a device id arrives in a URL or a
+ * cookie that anyone can plant, so linking on sight would let a stranger push
+ * their uploads into someone else's account.
+ */
 export async function linkDeviceCaptures(
   userId: string,
   deviceId: string | null,
